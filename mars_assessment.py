@@ -11,13 +11,18 @@ Email: siva82kb@gmail.com, sujiht.christopher52@gmail.com
 
 import sys
 import os
+import json
 import time
+import threading
+import urllib.request
+import urllib.error
 import serial.tools.list_ports
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QHBoxLayout, QPushButton, QLabel, QComboBox,
                                QGroupBox, QMessageBox, QFrame, QLineEdit,
                                QStackedWidget, QScrollArea, QRadioButton,
-                               QButtonGroup, QInputDialog, QCompleter)
+                               QButtonGroup, QInputDialog, QCompleter,
+                               QDialog, QListWidget, QListWidgetItem)
 from PySide6.QtCore import Qt, QTimer, Signal, QStringListModel
 from PySide6.QtGui import QFont, QIcon, QValidator
 
@@ -36,6 +41,62 @@ def _resource_path(relative: str) -> str:
     """Return absolute path — works both in dev and PyInstaller bundle."""
     base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, relative)
+
+
+# =========================================================
+# NeuroDash integration helpers
+# =========================================================
+
+# Patient list written by the NeuroDash dashboard agent.
+_PATIENTS_FILE = r'C:\NeuroDash\Patients.json'
+_DEVICE_ID     = 'MARS'
+
+
+def _get_mars_patients() -> list[dict]:
+    """Return all patient dicts from C:\\patients.json (synced by agent.py / sender.py)."""
+    try:
+        with open(_PATIENTS_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f).get('patients', [])
+    except Exception:
+        return []
+
+
+def _get_mars_patient_ids() -> list[str]:
+    """Return patient IDs from patients.json whose assessment_devices list contains MARS."""
+    ids = []
+    for p in _get_mars_patients():
+        pid = str(p.get('user_id', '')).strip()
+        if not pid:
+            continue
+        assessment_devices = [str(d).upper() for d in p.get('assessment_devices', [])]
+        if _DEVICE_ID.upper() in assessment_devices:
+            ids.append(pid.upper())
+    return sorted(set(ids))
+
+
+def _is_patient_allowed(patient_id: str) -> bool:
+    """True if patient_id is in patients.json with the correct assessment_device.
+
+    Fails open when the file is missing/empty — a network outage must never
+    block therapy.
+    """
+    ids = _get_mars_patient_ids()
+    if not ids:
+        return True  # file not yet synced: allow
+    return patient_id.upper() in ids
+
+
+def _agent_call(path: str, timeout: float = 3.0) -> dict | None:
+    """GET the NeuroDash agent at 127.0.0.1:<NEURODASH_AGENT_PORT>.
+    Returns parsed JSON or None if the agent is not running."""
+    port = int(os.environ.get('NEURODASH_AGENT_PORT', '5055'))
+    try:
+        url = f'http://127.0.0.1:{port}{path}'
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+    except Exception as e:
+        print(f"Agent call {path} failed: {e}")
+        return None
 
 
 class _UpperCaseValidator(QValidator):
@@ -118,16 +179,21 @@ class PatientEntryWidget(QWidget):
         self.id_input.textChanged.connect(self.update_lock_status)
         id_input_layout.addWidget(self.id_input)
 
-        # Live patient-ID autocomplete: narrows to known IDs starting with
-        # what's typed, via a dropdown. Typing an ID that isn't in the list
-        # is still accepted (creates a new patient).
+        # Autocomplete while typing (MatchContains so any part of the ID matches).
         self._id_completer_model = QStringListModel(self)
         self._id_completer = QCompleter(self._id_completer_model, self)
         self._id_completer.setCaseSensitivity(Qt.CaseInsensitive)
-        self._id_completer.setFilterMode(Qt.MatchStartsWith)
+        self._id_completer.setFilterMode(Qt.MatchContains)
         self._id_completer.setCompletionMode(QCompleter.PopupCompletion)
         self.id_input.setCompleter(self._id_completer)
         self.refresh_patient_id_list()
+
+        # Pick button — opens a searchable list of all MARS patients.
+        self.pick_btn = QPushButton("Pick")
+        self.pick_btn.setFixedWidth(60)
+        self.pick_btn.setToolTip("Choose patient from NeuroDash list")
+        self.pick_btn.clicked.connect(self.on_pick_patient)
+        id_input_layout.addWidget(self.pick_btn)
 
         self.demo_btn = QPushButton("Demo Mode")
         self.demo_btn.setToolTip("Skip registration - data will not be saved")
@@ -172,9 +238,12 @@ class PatientEntryWidget(QWidget):
         layout.addStretch()
 
     def refresh_patient_id_list(self):
-        """Reload known patient IDs into the autocomplete dropdown."""
-        from app_paths import get_all_patient_ids
-        self._id_completer_model.setStringList(get_all_patient_ids())
+        """Reload patient IDs from patients.json (MARS-assigned); fall back to local data."""
+        ids = _get_mars_patient_ids()
+        if not ids:
+            from app_paths import get_all_patient_ids
+            ids = get_all_patient_ids()
+        self._id_completer_model.setStringList(ids)
 
     def showEvent(self, event):
         """Refresh the patient ID list each time this screen becomes visible,
@@ -212,6 +281,61 @@ class PatientEntryWidget(QWidget):
             return self.phase_combo.currentText()
         return None
 
+    def on_pick_patient(self):
+        """Open a searchable patient list and fill the ID field on selection."""
+        ids = _get_mars_patient_ids()
+        if not ids:
+            QMessageBox.information(
+                self, "No Patients Available",
+                f"No MARS patients found in:\n{_PATIENTS_FILE}\n\n"
+                "Make sure the NeuroDash agent is running and has synced."
+            )
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Select Patient")
+        dlg.setMinimumWidth(360)
+        dlg.setMinimumHeight(400)
+        dlg_layout = QVBoxLayout(dlg)
+
+        search = QLineEdit()
+        search.setPlaceholderText("Type to filter…")
+        search.setMinimumHeight(35)
+        dlg_layout.addWidget(search)
+
+        list_widget = QListWidget()
+        list_widget.setAlternatingRowColors(True)
+        for pid in ids:
+            QListWidgetItem(pid, list_widget)
+        dlg_layout.addWidget(list_widget)
+
+        def _filter(text):
+            for i in range(list_widget.count()):
+                item = list_widget.item(i)
+                item.setHidden(text.upper() not in item.text())
+
+        def _confirm():
+            item = list_widget.currentItem()
+            if item:
+                self.id_input.setText(item.text())
+                dlg.accept()
+
+        search.textChanged.connect(_filter)
+        list_widget.itemDoubleClicked.connect(lambda _: _confirm())
+
+        btn_row = QHBoxLayout()
+        select_btn = QPushButton("Select")
+        select_btn.setMinimumHeight(35)
+        select_btn.clicked.connect(_confirm)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setMinimumHeight(35)
+        cancel_btn.clicked.connect(dlg.reject)
+        btn_row.addWidget(select_btn)
+        btn_row.addWidget(cancel_btn)
+        dlg_layout.addLayout(btn_row)
+
+        dlg.exec()
+
     def on_demo_clicked(self):
         """Handle demo button click."""
         # Use 'demo' as patient_id and 'A0' as default time_point for demo sessions
@@ -225,9 +349,17 @@ class PatientEntryWidget(QWidget):
             QMessageBox.warning(self, "No Session Type", "Please select Screening or Assessment.")
             return
 
-        patient_id = self.id_input.text().strip()
+        patient_id = self.id_input.text().strip().upper()
         if not patient_id:
             QMessageBox.warning(self, "Invalid Input", "Please enter a valid HOMER ID or use Demo mode.")
+            return
+
+        if not _is_patient_allowed(patient_id):
+            QMessageBox.critical(
+                self, "Patient Not Registered",
+                f"Patient ID '{patient_id}' is not assigned to this MARS device.\n\n"
+                "Please verify the ID or contact your administrator."
+            )
             return
 
         self.entry_complete.emit(patient_id, time_point, False)
@@ -257,9 +389,12 @@ class PatientEntryWidget(QWidget):
             return
 
         from app_paths import get_lock_file
-        lock_file = get_lock_file(patient_id, time_point)
+        locked = any(
+            get_lock_file(patient_id, time_point, limb).exists()
+            for limb in ('right', 'left')
+        )
 
-        if lock_file.exists():
+        if locked:
             # Locked: still allow entry, but only to view results (read-only).
             self.lock_label.setVisible(True)
             self.progress_label.setVisible(False)
@@ -555,6 +690,17 @@ class MarsAssessmentLauncher(QMainWindow):
 
     def start_main_launcher(self, patient_id, time_point, is_demo):
         """Transition from patient entry to main assessment launcher."""
+        # Claim the patient on the NeuroDash server before entering the launcher.
+        # A 409 means another device is already training this patient.
+        if not is_demo:
+            resp = _agent_call(f'/start?patient={patient_id}')
+            if resp is not None and not resp.get('ok'):
+                holder = resp.get('in_use_by') or {}
+                msg = (resp.get('message') or
+                       f"Patient {patient_id} is currently being assessed on another device.")
+                QMessageBox.critical(self, "Patient Already In Use", msg)
+                return  # stay on entry screen
+
         self.patient_id = patient_id
         self.time_point = time_point
         self.is_demo = is_demo
@@ -565,8 +711,12 @@ class MarsAssessmentLauncher(QMainWindow):
         self.session_cache = {}
 
         # A locked time point is entered in read-only (view results) mode.
+        # Check both limbs — session is considered locked if either limb is locked.
         from app_paths import get_lock_file
-        is_locked = (not is_demo) and get_lock_file(patient_id, time_point).exists()
+        is_locked = (not is_demo) and any(
+            get_lock_file(patient_id, time_point, limb).exists()
+            for limb in ('right', 'left')
+        )
         self.is_locked = is_locked
 
         # Add session info to title
@@ -619,9 +769,9 @@ class MarsAssessmentLauncher(QMainWindow):
         """Resolve (and cache) the session folder name for the current
         patient + given limb + time point.
 
-        All assessments launched for the same limb during one visit reuse the
-        same ``session<N>-<date>`` folder. The number auto-increments past any
-        existing session folder that already holds CSV files.
+        Naming follows the Pluto convention:
+            <limb_prefix>_<time_point>_<YYYYMMDD>_<HHMMSS>
+            e.g.  r_A0_20261008_090450   (right limb, A0, date/time)
         """
         key = (limb, self.time_point)
         if key in self.session_cache:
@@ -629,24 +779,16 @@ class MarsAssessmentLauncher(QMainWindow):
 
         from datetime import datetime
         from app_paths import get_assessment_dir
-        date_str = datetime.now().strftime("%Y-%m-%d")
+
+        limb_prefix = 'r' if limb.upper() == 'RIGHT' else 'l'
+        now = datetime.now()
+        subdir = f"{limb_prefix}_{self.time_point}_{now.strftime('%Y%m%d_%H%M%S')}"
+
         parent_dir = get_assessment_dir(self.patient_id, limb, self.time_point)
         parent_dir.mkdir(parents=True, exist_ok=True)
 
-        session_num = 1
-        while True:
-            candidate = parent_dir / f"session{session_num}-{date_str}"
-            if not candidate.exists():
-                subdir = f"session{session_num}-{date_str}"
-                break
-            if list(candidate.glob("*.csv")):
-                session_num += 1
-            else:
-                subdir = f"session{session_num}-{date_str}"
-                break
-
         self.session_cache[key] = subdir
-        print(f"Resolved session folder for {limb}/{self.time_point}: {subdir}")
+        print(f"Session folder for {limb}/{self.time_point}: {subdir}")
         return subdir
 
     def add_assessment_row(self, assess_type: str, title: str, subtitle: str, callback):
@@ -1108,7 +1250,8 @@ class MarsAssessmentLauncher(QMainWindow):
         """Create the lock marker for this patient's time point (both limbs)."""
         from datetime import datetime
         from app_paths import get_lock_file
-        lock_file = get_lock_file(self.patient_id, self.time_point)
+        limb = self.limb_combo.currentText().lower()
+        lock_file = get_lock_file(self.patient_id, self.time_point, limb)
         lock_file.parent.mkdir(parents=True, exist_ok=True)
 
         with open(lock_file, "w") as f:
@@ -1118,6 +1261,16 @@ class MarsAssessmentLauncher(QMainWindow):
 
         # Lock marker is part of the data -> back it up.
         self._request_backup()
+
+        # Release the patient lock and upload assessment CSVs to NeuroDash server.
+        # /assessment-done releases the patient AND triggers send_new_assessments
+        # (from server/assessment_send.py) in the background via the agent.
+        if not self.is_demo and self.patient_id:
+            from app_paths import get_data_dir
+            root = str(get_data_dir() / "fullassessment")
+            _agent_call(f'/assessment-done?root={root}')
+        else:
+            _agent_call('/stop')
 
     def launch_arm_weight_assessment(self):
         """Launch Arm Weight assessment window."""
@@ -1209,6 +1362,9 @@ class MarsAssessmentLauncher(QMainWindow):
             self.sync_timer.stop()
         if getattr(self, "sync_manager", None):
             self.sync_manager.shutdown()
+        # Release patient lock if a session was still active (e.g. window closed without locking).
+        if getattr(self, 'patient_id', None) and not getattr(self, 'is_demo', True):
+            _agent_call('/stop')
         event.accept()
 
 

@@ -4,13 +4,31 @@ All persistent data (assessments, logs, CSVs) lives under a single root so it
 survives being packaged into a built executable (PyInstaller/Nuitka), where the
 current working directory is not a reliable place to write.
 
-Windows-only for now: root is ``%USERPROFILE%\\Documents\\HomerMarsData``.
+Folder structure mirrors HomerPlutoData so data can be handled uniformly:
+
+    HomerMarsData/
+    ├── fullassessment/
+    │   └── <patient>/
+    │       └── <limb>/          (lowercase: right / left)
+    │           ├── <tp>.locked  (e.g. A0.locked)
+    │           └── <tp>/        (e.g. A0/)
+    │               └── <limb_prefix>_<tp>_<YYYYMMDD>_<HHMMSS>/
+    │                   └── *.csv
+    ├── screening/
+    │   └── <patient>/
+    │       └── <limb>/
+    │           ├── Screening.locked
+    │           └── Screening/
+    │               └── <limb_prefix>_Screening_<YYYYMMDD>_<HHMMSS>/
+    │                   └── *.csv
+    ├── logs/
+    └── config.json
 """
 
 import json
 from pathlib import Path
 
-APP_DIR_NAME = "HomerMarsData"
+APP_DIR_NAME = "HomerMARSData"
 
 
 def get_data_dir() -> Path:
@@ -25,28 +43,24 @@ def get_data_dir() -> Path:
 
 
 def get_assessment_dir(patient_id: str, limb: str, time_point: str) -> Path:
-    """Return the parent directory for a patient's assessment session folders.
+    """Return the time-point directory for a patient's assessment data.
 
-    Layout:
-        Screening:   <root>/Screening/<patient>/<limb>/
-        A0/A1/A2:    <root>/Assessment/<patient>/<limb>/<time_point>/
+    Layout (matches Pluto):
+        Screening:   <root>/screening/<patient>/<limb>/Screening/
+        A0/A1/A2:    <root>/fullassessment/<patient>/<limb>/<time_point>/
 
-    Session folders (``session<N>-<date>/``) are created beneath this. The
-    directory is not created here; callers create it when writing.
+    Session folders live beneath this directory. The directory itself is not
+    created here; callers create it when writing.
     """
     root = get_data_dir()
+    limb_lower = limb.lower()
     if time_point == "Screening":
-        return root / "Screening" / patient_id / limb
-    return root / "Assessment" / patient_id / limb / time_point
+        return root / "screening" / patient_id / limb_lower / "Screening"
+    return root / "fullassessment" / patient_id / limb_lower / time_point
 
 
 def get_log_dir(patient_id: str = "") -> Path:
-    """Return the log directory, creating it if needed.
-
-    Layout mirrors the assessment tree, rooted under a single ``logs`` folder:
-        With patient:    <root>/logs/<patient_id>/
-        Without patient: <root>/logs/
-    """
+    """Return the log directory, creating it if needed."""
     log_dir = get_data_dir() / "logs"
     if patient_id:
         log_dir = log_dir / patient_id
@@ -90,13 +104,12 @@ def set_saved_com_port(port: str) -> None:
 
 
 def get_all_patient_ids() -> list:
-    """Return all known patient IDs found under the Screening and Assessment
-    trees, sorted alphabetically. Used to populate the patient ID autocomplete
-    on the entry screen.
+    """Return all known patient IDs found under the screening and fullassessment
+    trees, sorted alphabetically.
     """
     root = get_data_dir()
     ids = set()
-    for tree in ("Screening", "Assessment"):
+    for tree in ("screening", "fullassessment"):
         tree_dir = root / tree
         if not tree_dir.exists():
             continue
@@ -116,31 +129,28 @@ ASSESSMENT_SUMMARY_FILENAMES = {
 def get_completed_assessment_types(patient_id: str, time_point: str) -> set:
     """Return which assessment types have a saved summary CSV for this
     patient_id + time_point, checking both limbs.
-
-    Limb is a robot configuration, not a patient attribute, so a completed
-    assessment file under either limb's directory counts as "done".
     """
     completed = set()
     for assess_type, filename in ASSESSMENT_SUMMARY_FILENAMES.items():
-        for limb in ("LEFT", "RIGHT"):
+        for limb in ("left", "right"):
             parent_dir = get_assessment_dir(patient_id, limb, time_point)
             if not parent_dir.exists():
                 continue
-            if any(parent_dir.glob(f"session*/{filename}")):
+            if any(parent_dir.glob(f"*/{filename}")):
                 completed.add(assess_type)
                 break
     return completed
 
 
-def get_lock_file(patient_id: str, time_point: str) -> Path:
-    """Return the lock-marker path for a patient's time point.
+def get_lock_file(patient_id: str, time_point: str, limb: str = "right") -> Path:
+    """Return the lock-marker path for a patient's limb + time point.
 
-    Locks are limb-independent (a time point is locked across both limbs), so
-    the marker lives above the ``<limb>`` level:
-        Screening:   <root>/Screening/<patient>/.locked
-        A0/A1/A2:    <root>/Assessment/<patient>/<time_point>.locked
+    Matches Pluto layout — the lock sits alongside the time-point folder:
+        Screening:   <root>/screening/<patient>/<limb>/Screening.locked
+        A0/A1/A2:    <root>/fullassessment/<patient>/<limb>/<time_point>.locked
     """
     root = get_data_dir()
+    limb_lower = limb.lower()
     if time_point == "Screening":
-        return root / "Screening" / patient_id / ".locked"
-    return root / "Assessment" / patient_id / f"{time_point}.locked"
+        return root / "screening" / patient_id / limb_lower / "Screening.locked"
+    return root / "fullassessment" / patient_id / limb_lower / f"{time_point}.locked"
