@@ -11,10 +11,11 @@ Email: siva82kb@gmail.com
 
 from enum import Enum
 import time
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from assessment_base import BaseAssessmentWindow, AromAssessState
 from mars_arom_data import MarsArom
 from discrete_reach_data import DiscreteReachData, DiscreteReachTarget
+from discrete_reach_summary import DiscreteReachSummaryWidget, TrialResultCard, compute_reach_metrics
 
 
 class DiscreteReachState(Enum):
@@ -29,6 +30,7 @@ class DiscreteReachState(Enum):
     HOLDING = 7
     TARGET_COMPLETE = 8
     ALL_DONE = 9
+    SHOWING_RESULT = 10  # per-trial result box on screen, waiting for the MARS button
 
 
 class AssessmentDiscreteReachWindow(BaseAssessmentWindow):
@@ -60,6 +62,8 @@ class AssessmentDiscreteReachWindow(BaseAssessmentWindow):
         self.target_trial_counts = {t: 0 for t in DiscreteReachTarget}
         self.last_tracked_target = DiscreteReachTarget.NONE
 
+        self._pending_next = None  # transition to run once the trial result card is dismissed
+        self.trial_card = None     # full-window per-trial result card (while shown)
         super().__init__(mars, patient_id, time_point, is_demo, session_subdir, parent, limb)
         self.canvas.instruction_text = "Discrete Reaching: Press robot button to begin"
 
@@ -254,6 +258,7 @@ class AssessmentDiscreteReachWindow(BaseAssessmentWindow):
                         self.canvas.instruction_text = "Assessment finished! Save the result or redo the assessment."
                         self.redo_btn.setVisible(True)
                         self.save_btn.setVisible(True)
+                        self._show_summary()
                         print("Discrete Reaching assessment finished.")
                     else:
                         peak_target = self.peak_sequence[self.current_peak_index]
@@ -267,22 +272,12 @@ class AssessmentDiscreteReachWindow(BaseAssessmentWindow):
                     self.canvas.completed_discrete_targets.add(target)
                     print(f"Completed {target.name} ({self.current_peak_index + 1}/{len(self.peak_sequence)})")
                     
+                    # Show this trial's result; the MARS button then continues with
+                    # either the final Home return (last target) or the next target.
                     if self.current_peak_index + 1 >= len(self.peak_sequence):
-                        # This was the last peak target. 
-                        # We must return to Home one last time to finish the loop.
-                        self.dr_state = DiscreteReachState.TARGET_COMPLETE
-                        self.canvas.discrete_reach_state = self.dr_state
-                        target_name = self._get_display_target_name(target)
-                        self.canvas.instruction_text = f"{target_name} complete! Return to Home to finish."
-                        # Use a state that indicates we are finished with peaks and just need to reach home
-                        QTimer.singleShot(self.FINAL_HOME_DELAY_MS, self.transition_to_final_home)
+                        self._show_trial_result(self.transition_to_final_home)
                     else:
-                        # Transition back to Home for the next peak
-                        self.dr_state = DiscreteReachState.TARGET_COMPLETE
-                        self.canvas.discrete_reach_state = self.dr_state
-                        target_name = self._get_display_target_name(target)
-                        self.canvas.instruction_text = f"{target_name} complete! Return to Home."
-                        QTimer.singleShot(self.POST_TARGET_DELAY_MS, self.auto_transition_after_hold)
+                        self._show_trial_result(self.auto_transition_after_hold)
 
     def _is_at_pos(self, y: float, z: float, target_pos: tuple) -> bool:
         """Check if current position is within tolerance of target."""
@@ -322,17 +317,67 @@ class AssessmentDiscreteReachWindow(BaseAssessmentWindow):
             self.dr_data.add_raw_data_point(row)
             self.dr_data.add_summary_point(row)
 
-        target_name = self._get_display_target_name(target)
-        self.dr_state = DiscreteReachState.TARGET_COMPLETE
-        self.canvas.discrete_reach_state = self.dr_state
-
+        # Show a "missed" result box; the MARS button then continues (last target
+        # still returns Home once to finish the loop).
         if self.current_peak_index + 1 >= len(self.peak_sequence):
-            # Last target timed out: still return Home once to finish the loop.
-            self.canvas.instruction_text = f"{target_name} timed out. Return to Home to finish."
-            QTimer.singleShot(self.FINAL_HOME_DELAY_MS, self.transition_to_final_home)
+            self._show_trial_result(self.transition_to_final_home)
         else:
-            self.canvas.instruction_text = f"{target_name} timed out. Return to Home."
-            QTimer.singleShot(self.POST_TARGET_DELAY_MS, self.auto_transition_after_hold)
+            self._show_trial_result(self.auto_transition_after_hold)
+
+    def _show_trial_result(self, next_step):
+        """Pause after a trial: show its result card until the MARS button is released.
+
+        ``next_step`` is the transition to run afterwards. If the trial's metrics
+        can't be matched to the current target, skip the box rather than stall.
+        """
+        reaches = compute_reach_metrics(self.dr_data, self.TARGET_TOLERANCE)["reaches"]
+        current = self.peak_sequence[self.current_peak_index]
+        if not reaches or reaches[-1]["target"] != current:
+            next_step()
+            return
+
+        total = len(self.peak_sequence)
+        number = self.current_peak_index + 1
+        labels = {t: self._get_display_target_name(t)
+                  for t in (DiscreteReachTarget.TOP, DiscreteReachTarget.LEFT, DiscreteReachTarget.RIGHT)}
+        home = self.dr_data.target_positions[DiscreteReachTarget.HOME]
+
+        self._pending_next = next_step
+        self.dr_state = DiscreteReachState.SHOWING_RESULT
+        self.canvas.discrete_reach_state = self.dr_state
+        self.canvas.countdown_timer = None
+        self.canvas.dr_is_in_target = False
+        self.canvas.instruction_text = f"Trial {number} of {total} done. Press the MARS button to continue."
+
+        # Full-window card: replaces the canvas until the MARS button is pressed.
+        self._hide_trial_card()
+        self.trial_card = TrialResultCard(reaches[-1], number, total, labels, home, self.limb == "RIGHT")
+        layout = self.centralWidget().layout()
+        layout.insertWidget(layout.indexOf(self.canvas), self.trial_card, 1)
+        self.canvas.setVisible(False)
+
+    def _hide_trial_card(self):
+        """Remove the per-trial result card (if shown) and bring the canvas back."""
+        if self.trial_card is not None:
+            self.centralWidget().layout().removeWidget(self.trial_card)
+            self.trial_card.deleteLater()
+            self.trial_card = None
+        self.canvas.setVisible(True)
+
+    def _continue_after_result(self):
+        """Close the trial result card and run the transition that was waiting."""
+        self._hide_trial_card()
+        next_step, self._pending_next = self._pending_next, None
+        if next_step is not None:
+            next_step()
+
+    def keyPressEvent(self, event):
+        """Space/Enter also dismiss the result box (handy without the robot)."""
+        if (self.dr_state == DiscreteReachState.SHOWING_RESULT
+                and event.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter)):
+            self._continue_after_result()
+            return
+        super().keyPressEvent(event)
 
     def transition_to_final_home(self):
         """Transition back to Home after the last peak target."""
@@ -355,7 +400,11 @@ class AssessmentDiscreteReachWindow(BaseAssessmentWindow):
     def handle_button_release(self):
         """Handle device button release for state machine transitions."""
         print(f"[DR] Button released in state: {self.dr_state}")
-        
+
+        if self.dr_state == DiscreteReachState.SHOWING_RESULT:
+            self._continue_after_result()
+            return
+
         if self.dr_state == DiscreteReachState.INACTIVE:
             # Start assessment
             super().handle_button_release()
@@ -377,7 +426,7 @@ class AssessmentDiscreteReachWindow(BaseAssessmentWindow):
         self.run_dr_state_machine()
 
         # Continuously log raw data
-        if self.mars is not None and self.dr_data is not None and getattr(self, "dr_state", None) not in (DiscreteReachState.INACTIVE, DiscreteReachState.INIT, DiscreteReachState.ALL_DONE):
+        if self.mars is not None and self.dr_data is not None and getattr(self, "dr_state", None) not in (DiscreteReachState.INACTIVE, DiscreteReachState.INIT, DiscreteReachState.ALL_DONE, DiscreteReachState.SHOWING_RESULT):
             _, y, z = self.mars.ep_pos_in_plane
             target = getattr(self.canvas, "current_discrete_reach_target", DiscreteReachTarget.NONE)
             
@@ -421,8 +470,31 @@ class AssessmentDiscreteReachWindow(BaseAssessmentWindow):
             self.dr_data.add_raw_data_point(row_dict)
             self.dr_data.add_summary_point(row_dict)
 
+    def _show_summary(self):
+        """Replace the canvas with the result overview card."""
+        self._hide_summary()
+        self.summary_widget = DiscreteReachSummaryWidget(
+            self.dr_data, self.canvas.current_arom,
+            self.TARGET_TOLERANCE, self._get_display_target_name,
+        )
+        layout = self.centralWidget().layout()
+        layout.insertWidget(layout.indexOf(self.canvas), self.summary_widget, 1)
+        self.canvas.setVisible(False)
+
+    def _hide_summary(self):
+        """Remove the overview card (if shown) and bring the canvas back."""
+        widget = getattr(self, "summary_widget", None)
+        if widget is not None:
+            self.centralWidget().layout().removeWidget(widget)
+            widget.deleteLater()
+            self.summary_widget = None
+        self.canvas.setVisible(True)
+
     def redo_assessment(self):
         """Discard discrete-reach samples and return to the initial prompt."""
+        self._hide_summary()
+        self._hide_trial_card()
+        self._pending_next = None
         mlap_arom = self.canvas.current_arom
         if mlap_arom is None:
             mlap_arom = MarsArom.find_latest_assessment(

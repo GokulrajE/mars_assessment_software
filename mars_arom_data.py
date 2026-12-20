@@ -299,8 +299,8 @@ class MarsArom:
             self.timestamp = datetime.now()
 
         # Target folder structure (see app_paths.get_assessment_dir):
-        #   Screening: <root>/Screening/<patient>/<limb>/session<N>-<date>/
-        #   A0/A1/A2:  <root>/Assessment/<patient>/<limb>/<time_point>/session<N>-<date>/
+        #   Screening: <root>/screening/<patient>/<limb>/Screening/session<N>-<date>/
+        #   A0/A1/A2:  <root>/fullassessment/<patient>/<limb>/<time_point>/session<N>-<date>/
         date_str = self.timestamp.strftime("%Y-%m-%d")
 
         # Build path based on patient_id, limb and time_point
@@ -581,15 +581,25 @@ class MarsArom:
 
         name = movement_type.lower()
         # Determine search patterns
+        # Current layout (see app_paths.get_assessment_dir):
+        #   screening/<patient>/<limb>/Screening/<session>/<name>-*.csv
+        #   fullassessment/<patient>/<limb>/<time_point>/<session>/<name>-*.csv
+        # The old Screening/ and Assessment/ layouts are kept as a fallback so
+        # data saved by earlier versions is still found.
         if patient_id and limb:
-            # patient+limb across any phase, both Screening and Assessment trees
+            # patient+limb across any phase, both screening and fullassessment trees
+            limb_l = limb.lower()
             patterns = [
+                f"screening/{patient_id}/{limb_l}/*/*/{name}-*.csv",
+                f"fullassessment/{patient_id}/{limb_l}/*/*/{name}-*.csv",
                 f"Screening/{patient_id}/{limb}/*/{name}-*.csv",
                 f"Assessment/{patient_id}/{limb}/*/*/{name}-*.csv",
             ]
         elif patient_id:
             # patient across any limb/phase in both trees
             patterns = [
+                f"screening/{patient_id}/*/*/*/{name}-*.csv",
+                f"fullassessment/{patient_id}/*/*/*/{name}-*.csv",
                 f"Screening/{patient_id}/*/*/{name}-*.csv",
                 f"Assessment/{patient_id}/*/*/*/{name}-*.csv",
             ]
