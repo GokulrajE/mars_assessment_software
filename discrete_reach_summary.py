@@ -112,6 +112,10 @@ def sparc(ts, vs, fs: float = 50.0, pad: int = 4, fc: float = 10.0, amp_th: floa
     return -sum(math.sqrt(((df) / span) ** 2 + (mf[i + 1] - mf[i]) ** 2) for i in range(last))
 
 
+SETTLE_HOLD = 0.3   # s speed must stay below threshold to count as settled
+SETTLE_TAIL = 0.25  # s of rest kept on the graph after settling
+
+
 def compute_reach_metrics(dr_data, tolerance: float) -> dict:
     """Per-reach and overall metrics from the logged summary trajectory.
 
@@ -142,34 +146,62 @@ def compute_reach_metrics(dr_data, tolerance: float) -> dict:
         if not moving or spawn is None:
             continue
 
-        samples, arrived_at = [], None
-        for r in moving:
+        # Everything logged for this trial, from spawn until the hold finished, so
+        # the velocity profile runs on until the arm is at rest (speed ~ 0).
+        trial_rows = [r for r in rows if str(r.get("MoveStates", "")).startswith(
+            ("MOVING_TO_TARGET", "IN_TARGET", "HOLD_STABILIZING", "HOLDING"))]
+
+        samples, full, arrived_at, arrived_idx = [], [], None, None
+        for r in trial_rows:
             y, z, t = r.get("EndPointYPlane"), r.get("EndPointZPlane"), _parse_time(r.get("SystemTime"))
             if y is None or z is None or t is None:
                 continue
-            samples.append((t, y, z))
-            if abs(y - spawn[0]) < tolerance and abs(z - spawn[1]) < tolerance:
+            full.append((t, y, z))
+            if arrived_at is None and abs(y - spawn[0]) < tolerance and abs(z - spawn[1]) < tolerance:
                 arrived_at = t
-                break
+                arrived_idx = len(full)  # samples up to and including arrival
+        samples = full[:arrived_idx] if arrived_idx else full
 
         reach = {"n": len(reaches) + 1, "target": target, "spawn": spawn,
                  "points": [(s[1], s[2]) for s in samples],
                  "reached": False, "speed": None, "time": None, "sparc": None,
                  "peak": None, "profile": None}
 
-        # Speed profile from spawn to arrival (or as far as the patient got).
-        ts, vs = _speed_series(samples) if len(samples) >= 2 else ([], [])
+        # Speed profile from spawn until the trial finished (arm at rest).
+        ts, vs = _speed_series(full) if len(full) >= 2 else ([], [])
+        settle = None
         if vs:
-            reach["profile"] = ([t - samples[0][0] for t in ts], vs)
+            # Stop the profile where the arm has settled: after the peak, speed
+            # below 5% of peak (min 1 cm/s) and staying there for SETTLE_HOLD s.
+            peak_i = max(range(len(vs)), key=lambda j: vs[j])
+            th = max(0.05 * vs[peak_i], 0.01)
+            for i in range(peak_i, len(vs)):
+                if vs[i] >= th:
+                    continue
+                j = i
+                while j < len(vs) and ts[j] - ts[i] < SETTLE_HOLD and vs[j] < th:
+                    j += 1
+                if j >= len(vs) or ts[j] - ts[i] >= SETTLE_HOLD:
+                    settle = i
+                    break
+            if settle is not None:
+                keep = max(k for k in range(len(ts)) if ts[k] <= ts[settle] + SETTLE_TAIL)
+                ts, vs = ts[:keep + 1], vs[:keep + 1]
+            reach["profile"] = ([t - full[0][0] for t in ts], vs)
 
         if arrived_at is not None and samples and arrived_at > samples[0][0]:
             duration = arrived_at - samples[0][0]
             path = sum(math.hypot(b[1] - a[1], b[2] - a[2]) for a, b in zip(samples, samples[1:]))
-            reach.update(reached=True, time=duration, speed=path / duration)
+            reach.update(reached=True, time=duration, speed=path / duration,
+                         arrival=arrived_at - full[0][0])
             if vs:
                 reach["peak"] = max(vs)
-                onset = next((i for i, v in enumerate(vs) if v >= 0.05 * max(vs)), 0)
-                reach["sparc"] = sparc(ts[onset:], vs[onset:])
+                # SPARC over the whole movement: onset -> arm settled.
+                th = 0.05 * max(vs)
+                onset = next((i for i, v in enumerate(vs) if v >= th), 0)
+                end = max(i for i, v in enumerate(vs) if v >= th)
+                reach["onset"] = ts[onset] - full[0][0]
+                reach["sparc"] = sparc(ts[onset:end + 1], vs[onset:end + 1])
         reaches.append(reach)
 
     def _mean(key):
@@ -283,6 +315,10 @@ def paint_icon(p: QPainter, name: str, rect: QRectF, color, width: float = 0.0):
         p.drawEllipse(P(.5, .5), s * .2, s * .2)
         p.setBrush(col)
         p.drawEllipse(P(.5, .5), s * .05, s * .05)
+    elif name == "ruler":   # distance
+        p.drawLine(P(.1, .5), P(.9, .5))
+        for fx, ln in ((.1, .3), (.3, .18), (.5, .3), (.7, .18), (.9, .3)):
+            p.drawLine(P(fx, .5 - ln / 2 - .02), P(fx, .5 + ln / 2 + .02))
     elif name == "home":
         p.drawPolyline(QPolygonF([P(.12, .5), P(.5, .17), P(.88, .5)]))
         p.drawPolyline(QPolygonF([P(.24, .44), P(.24, .84), P(.76, .84), P(.76, .44)]))
@@ -759,7 +795,7 @@ class _VelocityChart(_ChartCard):
 
     def __init__(self, reach: dict, color: QColor):
         super().__init__("speed", "Velocity profile",
-                         "Speed from target spawn to arrival" if reach["reached"]
+                         "Speed from target spawn until the arm is at rest" if reach["reached"]
                          else "Speed until the target timed out", _C_SPEED)
         self._reach = reach
         self._color = color if reach["reached"] else QColor("#8A9BB0")
@@ -848,6 +884,27 @@ class _VelocityChart(_ChartCard):
         for pt in pts[1:]:
             line.lineTo(pt)
         p.drawPath(line)
+
+        # Arrival marker (first entry into the target).
+        # Event lines: leaving Home (movement onset) and reaching the target.
+        for key, text, col in (("onset", "Left home", "#7A5AF8"),
+                               ("arrival", "Reached target", "#16A34A")):
+            tv = self._reach.get(key)
+            if tv is None or tv > ts[-1]:
+                continue
+            ex = X(tv)
+            p.setPen(QPen(QColor(col), 1.8, Qt.DashLine))
+            p.drawLine(QPointF(ex, plot.y()), QPointF(ex, plot.bottom()))
+            lf = _font(9, QFont.DemiBold)
+            lw = QFontMetricsF(lf).horizontalAdvance(text) + 14
+            lx = ex + 5 if ex + 5 + lw <= plot.right() else ex - 5 - lw
+            lr = QRectF(lx, plot.y() + 4, lw, 18)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(col))
+            p.drawRoundedRect(lr, 9, 9)
+            p.setFont(lf)
+            p.setPen(QColor("white"))
+            p.drawText(lr, Qt.AlignCenter, text)
 
         # Average speed line.
         if self._reach["speed"] is not None:
@@ -941,6 +998,27 @@ class _PathChart(_ChartCard):
                           Qt.SolidLine if ok else Qt.DashLine, Qt.RoundCap, Qt.RoundJoin))
             for a, b in zip(poly, poly[1:]):
                 p.drawLine(a, b)
+
+        # Distance chip (ruler icon + Home -> target distance), beside the guide line.
+        dist_cm = math.hypot(r["spawn"][0] - self._home[0], r["spawn"][1] - self._home[1]) * 100
+        tag = f"{dist_cm:.1f} cm"
+        tf = _font(11, QFont.DemiBold)
+        tw = QFontMetricsF(tf).horizontalAdvance(tag) + 46
+        dx, dy = tgt.x() - home.x(), tgt.y() - home.y()
+        ln = math.hypot(dx, dy) or 1.0
+        nx, ny = -dy / ln, dx / ln
+        if nx < -1e-6 or (abs(nx) <= 1e-6 and ny > 0):
+            nx, ny = -nx, -ny
+        off = abs(nx) * (tw / 2 + 12) + abs(ny) * 24
+        mid = QPointF((home.x() + tgt.x()) / 2 + nx * off, (home.y() + tgt.y()) / 2 + ny * off)
+        chip = QRectF(mid.x() - tw / 2, mid.y() - 13, tw, 26)
+        p.setPen(QPen(QColor("#D5DEE9"), 1.2))
+        p.setBrush(QColor("white"))
+        p.drawRoundedRect(chip, 13, 13)
+        paint_icon(p, "ruler", QRectF(chip.x() + 9, chip.y() + 4, 18, 18), _C_ROM, 1.7)
+        p.setFont(tf)
+        p.setPen(QColor(_INK))
+        p.drawText(QRectF(chip.x() + 30, chip.y(), tw - 34, 26), Qt.AlignLeft | Qt.AlignVCenter, tag)
 
         # Target marker + label.
         halo = QColor(self._color)

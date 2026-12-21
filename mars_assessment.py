@@ -420,7 +420,7 @@ class PatientEntryWidget(QWidget):
     def _update_progress_status(self, patient_id: str, time_point: str):
         """Show existing-patient progress (partial/complete) for this time point."""
         required = {"Screening": {"AP", "ML"}}.get(
-            time_point, {"AP", "ML", "MLAP", "ArmWeight", "DiscreteReaching"})
+            time_point, {"MLAP", "DiscreteReaching"})
 
         from app_paths import get_completed_assessment_types
         done = get_completed_assessment_types(patient_id, time_point) & required
@@ -478,6 +478,7 @@ class MarsAssessmentLauncher(QMainWindow):
 
         # Assessments not available during Screening (only AP and ML allowed)
         self.screening_excluded = {"MLAP", "ArmWeight", "DiscreteReaching"}
+        self.assessment_hidden = {"AP", "ML", "ArmWeight"}
 
         # COM port is persisted in config.json (Documents/HomerMarsData), not
         # picked from a dropdown each run.
@@ -732,8 +733,13 @@ class MarsAssessmentLauncher(QMainWindow):
 
         # Screening only allows AP, ML, MLAP. Hide the rest.
         is_screening = (time_point == "Screening")
+        # Assessment time points show only MLAP -> Discrete Reaching (AP, ML and
+        # Arm Weight are hidden, not removed).
         for a_type, row in self.assessment_rows.items():
-            row.setVisible(not (is_screening and a_type in self.screening_excluded))
+            if is_screening:
+                row.setVisible(a_type not in self.screening_excluded)
+            else:
+                row.setVisible(a_type not in self.assessment_hidden)
 
         # Results + eligibility: a Screening feature, and also kept available for
         # any locked session so results stay viewable after locking.
@@ -841,7 +847,12 @@ class MarsAssessmentLauncher(QMainWindow):
 
         # New assessment data on disk -> back it up.
         self._request_backup()
-        
+
+        # Assessment time points: MLAP flows straight into Discrete Reaching
+        # (after the MLAP window has closed itself).
+        if assess_type == "MLAP" and self.time_point != "Screening":
+            QTimer.singleShot(400, self.launch_discrete_reach_assessment)
+
         if assess_type in self.assessment_btns:
             btn = self.assessment_btns[assess_type]
             # Use green background for completed
